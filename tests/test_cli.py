@@ -144,3 +144,15 @@ def test_exec_keep_env_after_alias_is_parsed(monkeypatch, tmp_path: Path):
     assert rc == 0
     assert captured["keep_credential_env"] is True
     assert captured["command"] == ["modal", "app", "list"]
+
+
+def test_doctor_json_is_machine_readable(tmp_path, capsys):
+    import json as json_module
+
+    from modal_cockpit.cli import main
+
+    rc = main(["--home", str(tmp_path / "store"), "--config-path", str(tmp_path / ".modal.toml"), "doctor", "--json"])
+    payload = json_module.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert {"checks", "ok"} <= set(payload)
+    assert all({"level", "name", "message"} <= set(item) for item in payload["checks"])

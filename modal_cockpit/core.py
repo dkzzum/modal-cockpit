@@ -21,7 +21,7 @@ import tomlkit
 from .atomic import ensure_private_dir, exclusive_lock, write_text_atomic
 from .crypto import utc_now
 from .errors import CockpitError, ConfigError, ExternalCommandError, StoreError
-from .store import Store, validate_name
+from .store import Store, canonical_json_bytes, validate_name
 from .toml_config import (
     LoadedModalConfig,
     active_profiles,
@@ -101,49 +101,137 @@ class ModalCockpit:
             )
         self._write_config(text)
 
-    def _should_sync_live_section(self, alias: str, live: dict[str, Any]) -> bool:
+    @staticmethod
+    def _auth_part(section: dict[str, Any]) -> dict[str, Any]:
+        return {key: section[key] for key in AUTH_CONFIG_KEYS if key in section}
+
+    @classmethod
+    def _section_digest(cls, section: dict[str, Any]) -> str:
+        return hashlib.sha256(canonical_json_bytes(cls._auth_part(section))).hexdigest()
+
+    @staticmethod
+    def _has_auth(section: dict[str, Any]) -> bool:
+        return any(key in section for key in AUTH_CONFIG_KEYS)
+
+    def _is_restored_stale(self, alias: str, live: dict[str, Any], index: dict[str, Any]) -> bool:
+        """True when the live section is exactly what an old backup restore wrote and has not changed since."""
+
+        protection = index.get("restore_protection")
+        if protection is True:
+            return True
+        if not isinstance(protection, dict):
+            return False
+        return protection.get(alias) == self._section_digest(live)
+
+    def _resolve_live_section(
+        self,
+        alias: str,
+        live: dict[str, Any],
+        snapshot: dict[str, Any],
+        index: dict[str, Any],
+        *,
+        accept_restored: bool = False,
+    ) -> tuple[dict[str, Any], bool]:
+        """Decide which section is authoritative: returns (section to use, whether to store it as snapshot).
+
+        - a section restored from an old backup and untouched since never overwrites a newer snapshot;
+        - a damaged or credential-less live section is repaired from the snapshot credentials instead of
+          erasing them;
+        - otherwise live config is newer and wins.
+        """
+
+        def with_snapshot_auth(section: dict[str, Any]) -> dict[str, Any]:
+            merged = {key: value for key, value in section.items() if key not in AUTH_CONFIG_KEYS}
+            merged.update(self._auth_part(snapshot))
+            return merged
+
+        if not accept_restored and self._is_restored_stale(alias, live, index):
+            return with_snapshot_auth(live), False
         try:
             self._validate_auth_section(live)
+            live_valid = True
         except StoreError:
-            return False
-        live_has_auth = any(key in live for key in AUTH_CONFIG_KEYS)
-        if live_has_auth:
-            return True
-        existing = self.store.load_account(alias)
-        existing_has_auth = any(key in existing["section"] for key in AUTH_CONFIG_KEYS)
-        return not existing_has_auth
+            live_valid = False
+        if live_valid and (self._has_auth(live) or not self._has_auth(snapshot)):
+            return live, True
+        snapshot_is_oauth = any(key in snapshot for key in OAUTH_CONFIG_KEYS)
+        candidates = (OAUTH_CONFIG_KEYS, TOKEN_CONFIG_KEYS) if snapshot_is_oauth else (TOKEN_CONFIG_KEYS, OAUTH_CONFIG_KEYS)
+        for keep in candidates:
+            if not any(key in live for key in keep):
+                continue
+            narrowed = {key: value for key, value in live.items() if key not in AUTH_CONFIG_KEYS or key in keep}
+            try:
+                self._validate_auth_section(narrowed)
+            except StoreError:
+                continue
+            if not accept_restored and self._is_restored_stale(alias, narrowed, index):
+                return with_snapshot_auth(narrowed), False
+            return narrowed, True
+        if self._has_auth(snapshot):
+            return with_snapshot_auth(live), True
+        return live, False
+
+    def _clear_restore_protection(self, aliases: Sequence[str] | None = None) -> None:
+        index = self.store.load_index()
+        protection = index.get("restore_protection")
+        if not protection:
+            return
+        if aliases is None or not isinstance(protection, dict):
+            if aliases is None:
+                index.pop("restore_protection", None)
+                self.store.save_index(index)
+            return
+        for alias in aliases:
+            protection.pop(alias, None)
+        if not protection:
+            index.pop("restore_protection", None)
+        self.store.save_index(index)
 
     def _sync_managed_from_data_locked(
         self,
         data: dict[str, dict[str, Any]],
         *,
         exclude_alias: str | None = None,
+        accept_restored: bool = False,
     ) -> list[str]:
         synced: list[str] = []
+        resolved: list[str] = []
         index = self.store.load_index()
-        if index.get("restore_protection"):
-            return []
         for alias, meta in index["accounts"].items():
             if alias == exclude_alias:
                 continue
             profile = meta.get("modal_profile")
-            if isinstance(profile, str) and profile in data:
-                live = section_without_active(data[profile])
-                if not self._should_sync_live_section(alias, live):
-                    continue
+            if not isinstance(profile, str) or profile not in data:
+                continue
+            live = section_without_active(data[profile])
+            try:
+                snapshot = self.store.load_account(alias)["section"]
+            except CockpitError:
+                if accept_restored:
+                    raise
+                continue
+            section, store_it = self._resolve_live_section(alias, live, snapshot, index, accept_restored=accept_restored)
+            if not store_it or section != live:
+                continue
+            resolved.append(alias)
+            if live != snapshot:
                 self.store.save_account(alias, profile, live)
-                synced.append(alias)
+            synced.append(alias)
+        if not accept_restored:
+            self._clear_restore_protection(resolved)
         return synced
 
     def sync(self) -> list[str]:
-        """Refresh encrypted snapshots for managed profiles currently present in Modal config."""
+        """Refresh encrypted snapshots for managed profiles currently present in Modal config.
+
+        This is also the explicit way to accept credentials restored from a backup.
+        """
 
         with self.store.lock():
-            index = self.store.load_index()
-            index.pop("restore_protection", None)
-            self.store.save_index(index)
             cfg = self._load_config()
-            return self._sync_managed_from_data_locked(cfg.data)
+            synced = self._sync_managed_from_data_locked(cfg.data, accept_restored=True)
+            self._clear_restore_protection()
+            return synced
 
     def capture(self, alias: str | None = None, *, profile: str | None = None, force: bool = False) -> dict[str, Any]:
         with self.store.lock():
@@ -265,12 +353,20 @@ class ModalCockpit:
             cfg = self._load_config()
             backup_id = self._backup_if_exists(cfg, f"before-switch-{alias}")
 
-            synced = self._sync_managed_from_data_locked(cfg.data, exclude_alias=alias if force_snapshot else None)
-            account = self.store.load_account(alias)
-            protected = self.store.load_index().get("restore_protection")
+            synced = self._sync_managed_from_data_locked(cfg.data, exclude_alias=alias)
             restored_missing = modal_profile not in cfg.data
-            if restored_missing or force_snapshot or protected:
+            store_target = True
+            adopted_live = False
+            if restored_missing or force_snapshot:
                 upsert_profile_section(cfg.doc, modal_profile, account["section"], replace=True)
+            else:
+                live = section_without_active(cfg.data[modal_profile])
+                section, store_target = self._resolve_live_section(
+                    alias, live, account["section"], self.store.load_index()
+                )
+                adopted_live = store_target and section == live
+                if section != live:
+                    upsert_profile_section(cfg.doc, modal_profile, section, replace=True)
 
             set_only_active_profile(cfg.doc, modal_profile)
             new_text = render_toml(cfg.doc)
@@ -282,10 +378,13 @@ class ModalCockpit:
             self.store.save_account(
                 alias,
                 modal_profile,
-                section_without_active(new_data[modal_profile]),
+                section_without_active(new_data[modal_profile]) if store_target else account["section"],
                 mark_switched=True,
             )
             self.store.set_current_account(alias)
+            self._clear_restore_protection([alias])
+            if adopted_live and alias not in synced:
+                synced.append(alias)
             return SwitchResult(
                 alias=alias,
                 modal_profile=modal_profile,
@@ -304,19 +403,25 @@ class ModalCockpit:
             modal_profile = account["modal_profile"]
             cfg = self._load_config()
             ensure_no_multiple_active(cfg.data)
-            protected = self.store.load_index().get("restore_protection")
-            if modal_profile in cfg.data and not protected:
+            section = account["section"]
+            store_it = False
+            if modal_profile in cfg.data:
                 live = section_without_active(cfg.data[modal_profile])
-                if self._should_sync_live_section(alias, live):
-                    self.store.save_account(alias, modal_profile, live)
-                return False
-            if modal_profile in cfg.data and section_without_active(cfg.data[modal_profile]) == account["section"]:
-                return False
+                section, store_it = self._resolve_live_section(alias, live, account["section"], self.store.load_index())
+                if section == live:
+                    if store_it:
+                        if live != account["section"]:
+                            self.store.save_account(alias, modal_profile, live)
+                        self._clear_restore_protection([alias])
+                    return False
             self._backup_if_exists(cfg, f"before-restore-profile-{alias}")
-            upsert_profile_section(cfg.doc, modal_profile, account["section"], replace=True)
+            upsert_profile_section(cfg.doc, modal_profile, section, replace=True)
             new_text = render_toml(cfg.doc)
             validate_rendered_config(new_text)
             self._write_config_transaction(cfg, new_text)
+            if store_it and section != account["section"]:
+                self.store.save_account(alias, modal_profile, section)
+            self._clear_restore_protection([alias])
             return True
 
     def backup_now(self, *, reason: str = "manual") -> str:
@@ -330,17 +435,45 @@ class ModalCockpit:
 
     def restore_backup(self, backup_id: str) -> str | None:
         payload = self.store.read_backup(backup_id)
+        if Path(payload["source_path"]).resolve() != self.config_path:
+            raise ConfigError(f"backup создан для другого Modal config: {payload['source_path']}")
+        text = payload["text"]
+        restored = validate_rendered_config(text, allow_multiple_active=True)
         with self.store.lock():
             cfg = self._load_config()
-            pre_restore_backup = self._backup_if_exists(cfg, "before-restore")
-            text = payload["text"]
-            if "source_path" in payload and Path(payload["source_path"]).resolve() != self.config_path:
-                raise ConfigError(f"backup создан для другого Modal config: {payload['source_path']}")
-            validate_rendered_config(text, allow_multiple_active=True)
-            self._write_config_transaction(cfg, text)
             index = self.store.load_index()
-            index["restore_protection"] = True
+            previous = index.get("restore_protection")
+            protection = {}
+            for alias, meta in index["accounts"].items():
+                profile = meta.get("modal_profile")
+                if not isinstance(profile, str) or profile not in restored:
+                    continue
+                restored_section = self._auth_part(restored[profile])
+                if profile in cfg.data and restored_section == self._auth_part(cfg.data[profile]):
+                    if previous is True:
+                        protection[alias] = self._section_digest(restored_section)
+                    elif isinstance(previous, dict) and alias in previous:
+                        protection[alias] = previous[alias]
+                    continue
+                try:
+                    snapshot_account = self.store.load_account(alias)
+                except CockpitError:
+                    snapshot_account = None
+                if snapshot_account is not None:
+                    if restored_section == self._auth_part(snapshot_account["section"]):
+                        continue
+                    snapshot_updated = snapshot_account.get("updated_at")
+                    backup_created = payload.get("created_at")
+                    if isinstance(snapshot_updated, str) and isinstance(backup_created, str) and snapshot_updated < backup_created:
+                        continue
+                protection[alias] = self._section_digest(restored_section)
+            if protection:
+                index["restore_protection"] = protection
+            else:
+                index.pop("restore_protection", None)
             self.store.save_index(index)
+            pre_restore_backup = self._backup_if_exists(cfg, "before-restore")
+            self._write_config_transaction(cfg, text)
             return pre_restore_backup
 
     def remove_account(self, alias: str, *, delete_profile: bool = False) -> dict[str, Any]:
@@ -380,6 +513,7 @@ class ModalCockpit:
                 validate_rendered_config(new_text)
                 self._write_config_transaction(cfg, new_text)
             self.store.delete_account(alias)
+            self._clear_restore_protection([alias])
             return {"alias": alias, "modal_profile": modal_profile, "removed_profile": removed_profile, "backup_id": backup_id}
 
     def list_accounts(self) -> dict[str, Any]:
@@ -500,7 +634,11 @@ class ModalCockpit:
                 break
             pending += chunk
             if len(pending) > 4096:
-                emit, pending = pending[:-256], pending[-256:]
+                cut = max(pending.rfind(separator) for separator in (b"\n", b"\r", b" ", b"\t"))
+                if cut < 0 and len(pending) <= 1 << 20:
+                    continue
+                cut = len(pending) if cut < 0 else cut + 1
+                emit, pending = pending[:cut], pending[cut:]
                 os.write(2, self._redact_bytes_for_alias(emit, alias))
         if pending:
             os.write(2, self._redact_bytes_for_alias(pending, alias))
@@ -817,6 +955,7 @@ class ModalCockpit:
         destination_environment: str | None = None,
         verify: bool = False,
     ) -> dict[str, Any]:
+        self.store.ensure_layout()
         transfer_lock = self.store.root / "modal-cockpit-transfer.lock"
         with exclusive_lock(transfer_lock):
             return self._transfer_volume_unlocked(
@@ -953,12 +1092,26 @@ class ModalCockpit:
                     for relative, expected in source_manifest.items()
                     if verify_manifest.get(relative) != expected
                 ]
+                if not force:
+                    mismatches.extend(sorted(set(verify_manifest) - set(source_manifest)))
                 if mismatches:
                     raise CockpitError(
-                        f"verification failed для {len(mismatches)} файлов; destination не откатывался автоматически"
+                        f"verification failed для {len(mismatches)} файлов ({', '.join(mismatches[:5])}); "
+                        "destination не откатывался автоматически"
                     )
                 verified = True
             elif verify:
+                destination_inventory = self.inventory_volume(
+                    destination_alias,
+                    destination_volume,
+                    environment=destination_environment,
+                    collision_root=parent,
+                )
+                unexpected = sorted(path for path, (kind, _size) in destination_inventory.items() if kind == "file")
+                if unexpected and not force:
+                    raise CockpitError(
+                        f"verification failed: source пуст, но destination содержит файлы: {', '.join(unexpected[:5])}"
+                    )
                 verified = True
 
             return {
@@ -987,6 +1140,7 @@ class ModalCockpit:
         destination_environment: str | None = None,
         verify: bool = False,
     ) -> list[dict[str, Any]]:
+        self.store.ensure_layout()
         transfer_lock = self.store.root / "modal-cockpit-transfer.lock"
         with exclusive_lock(transfer_lock):
             return self._transfer_volumes_locked(

@@ -29,7 +29,7 @@ Before choosing an account, inspect the managed account list:
 ```bash
 modal-cockpit list --json
 modal-cockpit current --json
-modal-cockpit doctor --strict
+modal-cockpit doctor --strict --json
 ```
 
 Use the exact account alias from `modal-cockpit list`; do not guess aliases. If

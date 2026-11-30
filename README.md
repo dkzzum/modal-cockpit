@@ -201,7 +201,7 @@ Important behavior and limitations:
 - temporary data is deleted after a normal exit, but it is plaintext while the transfer is running and can remain after SIGKILL/power loss;
 - before download the source volume is recursively inventoried. Symlinks, FIFOs, sockets, absolute/`..` path components and filename collisions on the local filesystem abort the transfer before download. After download, missing files and size mismatches are checked before any destination upload. Empty directories, timestamps and executable bits are not guaranteed to be preserved;
 - copying a live volume is not snapshot-consistent; stop writers first. Inventory reduces silent-omission and unsafe-path risk but cannot eliminate races with concurrent writers. A failed upload can leave a partial destination volume;
-- `--verify` re-downloads the destination and compares SHA-256 for copied files. It validates the upload side, but cannot independently prove that Modal's original source download was correct; it increases bandwidth/time and does not roll back a failed copy;
+- `--verify` re-downloads the destination and compares SHA-256 for copied files. Without `--force` it also fails if the destination contains files that were not in the source; for an empty source it checks that the destination has no files. It validates the upload side, but cannot independently prove that Modal's original source download was correct; it increases bandwidth/time and does not roll back a failed copy;
 - transfer cannot bypass Modal billing or access restrictions: the source account must still be able to read the volume;
 - volume metadata/backend version is not copied; auto-created volumes use Modal defaults. Tested against Modal CLI 1.6.4;
 - legacy `modal.NetworkFileSystem` objects are not supported by this command.
@@ -234,7 +234,9 @@ A fresh backup of the current state is created before restore.
 
 Backups contain the Modal config, but restore intentionally does not roll back the encrypted account snapshots in `accounts/`. This avoids losing newer credentials that may have been captured after the backup was created.
 
-After a restore, automatic snapshot synchronization is suspended: the restored config may contain old credentials, and routine operations (`switch`, `exec`, `transfer`) must not silently copy them back over newer encrypted snapshots. While suspended, operations keep using the stored snapshots as-is. If you deliberately want to accept the restored live credentials into the encrypted snapshots, run:
+After a restore, the credentials of every managed profile that the restore actually changed are remembered by digest, provided the encrypted snapshot was updated after the backup was taken: such restored credentials are older, and routine operations (`switch`, `exec`, `transfer`) must not silently copy them back over the newer snapshot. While the restored credentials are unchanged, operations put the snapshot credentials back into the config and keep the restored non-credential settings. As soon as you change the credentials after the restore (for example `modal token new`), the live section is treated as newer again and is synchronized as usual.
+
+A damaged live section (for example `token_secret` missing, or token and OAuth mixed) never overwrites a credentialed snapshot: `switch` and `exec` repair its credentials from the snapshot and keep the other live settings. If you deliberately want to accept the restored live credentials into the encrypted snapshots, run:
 
 ```bash
 modal-cockpit sync

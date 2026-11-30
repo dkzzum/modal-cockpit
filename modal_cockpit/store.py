@@ -79,6 +79,10 @@ def validate_name(value: str, *, label: str) -> str:
         raise StoreError(f"{label} слишком длинный (максимум 256 символов)")
     if any(ord(ch) < 32 or ch == "\x7f" for ch in value):
         raise StoreError(f"{label} не может содержать управляющие символы")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise StoreError(f"{label} содержит символы, не представимые в UTF-8") from exc
     return value
 
 

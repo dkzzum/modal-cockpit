@@ -1287,3 +1287,299 @@ def test_doctor_detects_orphaned_transfer_journal(cockpit, tmp_path: Path):
     assert journal_checks
     assert journal_checks[0]["level"] == "warn"
     assert "volume-transfer-leftover" in journal_checks[0]["message"]
+
+
+TWO_ACCOUNTS = (
+    '[alpha]\ntoken_id = "ak-alpha"\ntoken_secret = "as-alpha"\nactive = true\n\n'
+    '[beta]\ntoken_id = "ak-beta"\ntoken_secret = "as-beta"\n'
+)
+
+
+def seed_alpha_beta(cockpit):
+    cockpit.config_path.write_text(TWO_ACCOUNTS, encoding="utf-8")
+    cockpit.capture("alpha", profile="alpha")
+    cockpit.capture("beta", profile="beta")
+
+
+def test_switch_repairs_damaged_live_section_instead_of_erasing_snapshot(cockpit):
+    seed_alpha_beta(cockpit)
+    cockpit.config_path.write_text(TWO_ACCOUNTS.replace('token_secret = "as-beta"\n', ""), encoding="utf-8")
+
+    cockpit.switch("beta")
+
+    assert cockpit.store.load_account("beta")["section"]["token_secret"] == "as-beta"
+    assert read_toml(cockpit.config_path)["beta"]["token_secret"] == "as-beta"
+
+
+def test_failed_sync_keeps_restore_protection(cockpit):
+    seed_alpha_beta(cockpit)
+    backup_id = cockpit.backup_now()
+    cockpit.config_path.write_text(TWO_ACCOUNTS.replace("as-beta", "as-beta-new"), encoding="utf-8")
+    cockpit.sync()
+    cockpit.restore_backup(backup_id)
+    assert cockpit.store.load_index()["restore_protection"].keys() == {"beta"}
+
+    restored = cockpit.config_path.read_text(encoding="utf-8")
+    cockpit.config_path.write_text("[[broken", encoding="utf-8")
+    with pytest.raises(ConfigError):
+        cockpit.sync()
+    assert cockpit.store.load_index().get("restore_protection")
+
+    cockpit.config_path.write_text(restored, encoding="utf-8")
+    cockpit.switch("alpha")
+    assert cockpit.store.load_account("beta")["section"]["token_secret"] == "as-beta-new"
+
+
+def test_restore_protection_survives_switch_and_keeps_post_restore_rotation(cockpit):
+    seed_alpha_beta(cockpit)
+    backup_id = cockpit.backup_now()
+    cockpit.config_path.write_text(TWO_ACCOUNTS.replace("as-beta", "as-beta-new"), encoding="utf-8")
+    cockpit.sync()
+    cockpit.restore_backup(backup_id)
+
+    cockpit.switch("beta")
+    assert cockpit.store.load_account("beta")["section"]["token_secret"] == "as-beta-new"
+    assert read_toml(cockpit.config_path)["beta"]["token_secret"] == "as-beta-new"
+    assert not cockpit.store.load_index().get("restore_protection")
+
+    cockpit.restore_backup(backup_id)
+    rotated = cockpit.config_path.read_text(encoding="utf-8").replace('"as-beta"', '"as-beta-rotated"')
+    cockpit.config_path.write_text(rotated, encoding="utf-8")
+    cockpit.ensure_profile_present("beta")
+    assert cockpit.store.load_account("beta")["section"]["token_secret"] == "as-beta-rotated"
+    assert read_toml(cockpit.config_path)["beta"]["token_secret"] == "as-beta-rotated"
+
+
+def test_corrupt_snapshot_of_other_account_does_not_block_switch(cockpit):
+    seed_alpha_beta(cockpit)
+    cockpit.store.account_path("beta").write_text("garbage", encoding="utf-8")
+    result = cockpit.switch("alpha")
+    assert result.modal_profile == "alpha"
+
+
+def test_restore_rejects_foreign_config_backup_without_side_effects(cockpit, tmp_path: Path):
+    seed_alpha_beta(cockpit)
+    backup_id = cockpit.backup_now()
+    other = ModalCockpit(store_home=cockpit.store.root, config_path=tmp_path / "other.toml")
+    (tmp_path / "other.toml").write_text('[x]\nactive = true\n', encoding="utf-8")
+    before = sorted(cockpit.store.backups_dir.glob("*.mcbackup"))
+
+    with pytest.raises(ConfigError):
+        other.restore_backup(backup_id)
+
+    assert sorted(cockpit.store.backups_dir.glob("*.mcbackup")) == before
+    assert (tmp_path / "other.toml").read_text(encoding="utf-8") == '[x]\nactive = true\n'
+    assert not cockpit.store.load_index().get("restore_protection")
+
+
+def test_backup_with_valid_envelope_but_wrong_digest_is_rejected(cockpit):
+    from modal_cockpit.store import BACKUP_KIND, canonical_json_bytes
+
+    seed_alpha_beta(cockpit)
+    backup_id = cockpit.backup_now()
+    payload = cockpit.store.read_backup(backup_id)
+    payload["text"] = payload["text"].replace("as-alpha", "as-evil")
+    path = cockpit.store.backups_dir / backup_id
+    path.write_text(cockpit.store.cipher.encrypt(BACKUP_KIND, canonical_json_bytes(payload)), encoding="utf-8")
+
+    with pytest.raises(StoreError):
+        cockpit.store.read_backup(backup_id)
+    with pytest.raises(StoreError, match="идентификатор"):
+        cockpit.store.read_backup("../backups/" + backup_id)
+
+
+def test_config_changed_during_operation_is_not_overwritten(cockpit, monkeypatch):
+    import modal_cockpit.core as core_module
+
+    seed_alpha_beta(cockpit)
+    original_render = core_module.render_toml
+
+    def racing_render(doc):
+        cockpit.config_path.write_text(TWO_ACCOUNTS + "\n[gamma]\nserver_url = 'x'\n", encoding="utf-8")
+        return original_render(doc)
+
+    monkeypatch.setattr(core_module, "render_toml", racing_render)
+    with pytest.raises(ConfigError):
+        cockpit.switch("beta")
+    assert "gamma" in read_toml(cockpit.config_path)
+
+
+def test_exec_environment_strips_terminal_forcing_variables(cockpit, monkeypatch):
+    seed_alpha_beta(cockpit)
+    for name in ("FORCE_COLOR", "FORCE_TERMINAL", "TTY_COMPATIBLE"):
+        monkeypatch.setenv(name, "1")
+    env = cockpit.build_exec_environment("alpha")
+    assert not {"FORCE_COLOR", "FORCE_TERMINAL", "TTY_COMPATIBLE"} & set(env)
+
+
+def test_names_with_unencodable_characters_are_rejected():
+    from modal_cockpit.store import validate_name
+
+    with pytest.raises(StoreError, match="UTF-8"):
+        validate_name("\ud800", label="имя аккаунта")
+
+
+def test_streaming_redaction_never_splits_a_secret_across_chunks(cockpit, tmp_path: Path, capfd):
+    seed_alpha_beta(cockpit)
+    script = tmp_path / "emit.py"
+    leaked = []
+    for pad in range(7880, 7960, 3):
+        script.write_text(
+            f"import sys\nsys.stdout.write('x' * {pad} + ' as-beta-not-alias as-alpha ' + 'y' * 5000)\n",
+            encoding="utf-8",
+        )
+        cockpit._run_modal_streaming_redacted([sys.executable, str(script)], dict(os.environ), "alpha")
+        err = capfd.readouterr().err
+        if "beta-not-alias" in err or "alpha " in err.replace("[redacted]", ""):
+            leaked.append(pad)
+    assert leaked == []
+
+
+def test_transfer_rejects_corrupted_source_download_before_upload(cockpit, tmp_path: Path, monkeypatch):
+    seed_transfer_accounts(cockpit)
+    state_path = install_fake_volume_modal(
+        tmp_path,
+        monkeypatch,
+        {
+            "profiles": {"alpha": {"volumes": {"data": {"a.txt": "hello"}}}, "beta": {"volumes": {}}},
+            "corrupt_downloads": {"alpha:data": True},
+        },
+    )
+    with pytest.raises(CockpitError, match="incomplete"):
+        cockpit.transfer_volume("alpha", "beta", "data")
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert state["profiles"]["beta"]["volumes"].get("data", {}) == {}
+
+
+def test_verify_flags_unexpected_destination_files_without_force(cockpit, tmp_path: Path, monkeypatch):
+    seed_transfer_accounts(cockpit)
+    install_fake_volume_modal(
+        tmp_path,
+        monkeypatch,
+        {"profiles": {"alpha": {"volumes": {"data": {"a.txt": "hello"}}}, "beta": {"volumes": {}}}},
+    )
+    original_manifest = ModalCockpit._file_manifest
+
+    def manifest_with_intruder(self, root, files):
+        result = original_manifest(self, root, files)
+        if Path(root).name.startswith("volume-verify-"):
+            result["intruder.txt"] = (1, "0" * 64)
+        return result
+
+    monkeypatch.setattr(ModalCockpit, "_file_manifest", manifest_with_intruder)
+    with pytest.raises(CockpitError, match="intruder.txt"):
+        cockpit.transfer_volume("alpha", "beta", "data", verify=True)
+
+
+def test_restoring_current_state_drops_stale_protection(cockpit):
+    seed_alpha_beta(cockpit)
+    current_backup = cockpit.backup_now()
+    cockpit.config_path.write_text(TWO_ACCOUNTS.replace("as-beta", "as-beta-new"), encoding="utf-8")
+    cockpit.sync()
+    newer_backup = cockpit.backup_now()
+    cockpit.restore_backup(current_backup)
+    assert cockpit.store.load_index().get("restore_protection")
+    cockpit.restore_backup(newer_backup)
+    assert not cockpit.store.load_index().get("restore_protection")
+
+
+def test_failed_restore_never_marks_current_live_credentials_as_stale(cockpit, monkeypatch):
+    seed_alpha_beta(cockpit)
+    cockpit.config_path.write_text(TWO_ACCOUNTS.replace("as-beta", "as-beta-new"), encoding="utf-8")
+    backup_id = cockpit.backup_now()
+
+    def concurrent_change(*args, **kwargs):
+        raise ConfigError("simulated concurrent modification")
+
+    monkeypatch.setattr(cockpit, "_write_config_transaction", concurrent_change)
+    with pytest.raises(ConfigError):
+        cockpit.restore_backup(backup_id)
+    monkeypatch.undo()
+
+    cockpit.ensure_profile_present("beta")
+    assert read_toml(cockpit.config_path)["beta"]["token_secret"] == "as-beta-new"
+    assert cockpit.store.load_account("beta")["section"]["token_secret"] == "as-beta-new"
+
+
+def test_explicit_sync_reports_unreadable_snapshot(cockpit):
+    seed_alpha_beta(cockpit)
+    cockpit.store.account_path("beta").write_text("garbage", encoding="utf-8")
+    with pytest.raises(CryptoError):
+        cockpit.sync()
+
+
+def test_switch_reports_only_really_synced_accounts(cockpit):
+    seed_alpha_beta(cockpit)
+    assert "beta" not in cockpit.switch("beta", force_snapshot=True).synced_accounts
+    assert "alpha" in cockpit.switch("alpha").synced_accounts
+
+
+def test_remove_drops_restore_protection_entry(cockpit):
+    seed_alpha_beta(cockpit)
+    backup_id = cockpit.backup_now()
+    cockpit.config_path.write_text(TWO_ACCOUNTS.replace("as-beta", "as-beta-new"), encoding="utf-8")
+    cockpit.sync()
+    cockpit.restore_backup(backup_id)
+    cockpit.remove_account("beta")
+    assert "beta" not in (cockpit.store.load_index().get("restore_protection") or {})
+
+
+def test_second_restore_of_same_old_section_keeps_protection(cockpit):
+    seed_alpha_beta(cockpit)
+    first = cockpit.backup_now()
+    second = cockpit.backup_now()
+    cockpit.config_path.write_text(TWO_ACCOUNTS.replace("as-beta", "as-beta-new"), encoding="utf-8")
+    cockpit.sync()
+    cockpit.restore_backup(first)
+    cockpit.restore_backup(second)
+    cockpit.ensure_profile_present("beta")
+    assert cockpit.store.load_account("beta")["section"]["token_secret"] == "as-beta-new"
+
+
+def test_repair_keeps_newer_complete_live_token_and_drops_conflicting_oauth(cockpit):
+    seed_alpha_beta(cockpit)
+    damaged = TWO_ACCOUNTS.replace('token_secret = "as-beta"\n', 'token_secret = "as-beta-new"\noauth_refresh_token = "x"\n')
+    cockpit.config_path.write_text(damaged, encoding="utf-8")
+
+    cockpit.ensure_profile_present("beta")
+
+    beta = read_toml(cockpit.config_path)["beta"]
+    assert beta["token_secret"] == "as-beta-new"
+    assert "oauth_refresh_token" not in beta
+    assert cockpit.store.load_account("beta")["section"]["token_secret"] == "as-beta-new"
+
+
+def test_restore_keeps_restored_settings_but_never_regresses_credentials(cockpit):
+    seed_alpha_beta(cockpit)
+    with_setting = TWO_ACCOUNTS.replace('[beta]\n', '[beta]\nenvironment = "restored-env"\n')
+    cockpit.config_path.write_text(with_setting, encoding="utf-8")
+    cockpit.sync()
+    backup_id = cockpit.backup_now()
+    cockpit.config_path.write_text(TWO_ACCOUNTS.replace("as-beta", "as-beta-new"), encoding="utf-8")
+    cockpit.sync()
+    cockpit.restore_backup(backup_id)
+
+    edited = cockpit.config_path.read_text(encoding="utf-8").replace('"restored-env"', '"edited-after-restore"')
+    cockpit.config_path.write_text(edited, encoding="utf-8")
+    cockpit.switch("beta")
+
+    beta = read_toml(cockpit.config_path)["beta"]
+    assert beta["token_secret"] == "as-beta-new"
+    assert beta["environment"] == "edited-after-restore"
+    assert cockpit.store.load_account("beta")["section"]["token_secret"] == "as-beta-new"
+
+
+def test_restore_does_not_protect_snapshot_older_than_backup(cockpit, monkeypatch):
+    import modal_cockpit.store as store_module
+
+    clock = iter(f"2026-01-01T00:00:{second:02d}Z" for second in range(60))
+    monkeypatch.setattr(store_module, "utc_now", lambda: next(clock))
+    seed_alpha_beta(cockpit)
+    old_backup = cockpit.backup_now()
+    cockpit.config_path.write_text(TWO_ACCOUNTS.replace("as-beta", "as-beta-unsynced"), encoding="utf-8")
+    newer_backup = cockpit.backup_now()
+    cockpit.restore_backup(old_backup)
+    cockpit.restore_backup(newer_backup)
+
+    cockpit.ensure_profile_present("beta")
+    assert read_toml(cockpit.config_path)["beta"]["token_secret"] == "as-beta-unsynced"

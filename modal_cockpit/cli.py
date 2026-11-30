@@ -255,8 +255,8 @@ def cmd_transfer(args: argparse.Namespace) -> int:
     if args.all_volumes and args.destination_volume:
         raise CockpitError("--dest-volume можно использовать только при переносе одного volume")
 
-    if args.source_account == args.destination_account and not args.destination_volume:
-        raise CockpitError("source и destination account совпадают; укажите другой аккаунт или --dest-volume")
+    if args.source_account == args.destination_account:
+        raise CockpitError("source и destination account совпадают; transfer копирует только между разными аккаунтами")
     if args.destination_volume:
         cockpit.validate_destination_volume_name(args.destination_volume)
     target = "all volumes" if args.all_volumes else f"volume {args.volume} -> {args.destination_volume or args.volume}"
@@ -377,12 +377,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     checks = cockpit.doctor(fix_permissions=args.fix_permissions)
     worst = 0
     for item in checks:
-        level = item["level"].upper()
-        print(f"{level:5} {item['name']}: {item['message']}")
+        if not args.json:
+            level = item["level"].upper()
+            print(f"{level:5} {item['name']}: {item['message']}")
         if item["level"] == "error":
             worst = 2
         elif item["level"] == "warn" and worst == 0:
             worst = 1
+    if args.json:
+        print_json({"checks": checks, "ok": worst == 0})
     return worst if args.strict else 0
 
 
@@ -490,6 +493,7 @@ def make_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("doctor", help="validate config/store state and permissions")
     p.add_argument("--fix-permissions", action="store_true", help="chmod Modal config to 0600 if needed")
     p.add_argument("--strict", action="store_true", help="return non-zero on warnings/errors")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
     p.set_defaults(func=cmd_doctor)
 
     return parser

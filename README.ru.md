@@ -194,7 +194,7 @@ modal-cockpit transfer personal work my-volume --verify --yes
 - во время переноса данные локально лежат в plaintext; временная директория удаляется после нормального завершения, но может остаться после SIGKILL/отключения питания;
 - перед download source volume рекурсивно инвентаризируется. Symlink, FIFO, socket, absolute/`..` path components и filename collisions на локальной FS останавливают перенос до download. После download проверяются missing files и size mismatch до любого upload в destination. Пустые директории, timestamps и executable bits не гарантированно сохраняются;
 - копирование живого volume не является snapshot-consistent; сначала остановите писателей. Inventory снижает риск silent omission и unsafe paths, но не устраняет race с concurrent writers. При ошибке upload целевой volume может остаться частично скопированным;
-- `--verify` повторно скачивает destination и сравнивает SHA-256 скопированных файлов. Это проверяет upload-сторону, но не может независимо доказать корректность исходного download Modal CLI; проверка увеличивает bandwidth/время и не откатывает failed copy;
+- `--verify` повторно скачивает destination и сравнивает SHA-256 скопированных файлов. Без `--force` проверка также падает, если в destination есть файлы, которых не было в source; для пустого source проверяется, что в destination нет файлов. Это проверяет upload-сторону, но не может независимо доказать корректность исходного download Modal CLI; проверка увеличивает bandwidth/время и не откатывает failed copy;
 - transfer не обходит биллинговые или access restrictions Modal: исходный аккаунт всё ещё должен иметь возможность читать volume;
 - metadata/backend version volume не копируются; автоматически созданные volumes используют настройки Modal по умолчанию. Проверено с Modal CLI 1.6.4;
 - legacy `modal.NetworkFileSystem` этой командой не поддерживается.
@@ -227,7 +227,9 @@ modal-cockpit restore <backup-id> --yes
 
 Важно: backups хранят состояние Modal config. Encrypted account snapshots в `accounts/` специально не удаляются и не откатываются, чтобы не потерять более новые credentials, которые могли быть сохранены после создания backup.
 
-После restore автоматическая синхронизация снапшотов приостанавливается: восстановленный config может содержать старые credentials, и обычные операции (`switch`, `exec`, `transfer`) не должны silently перезаписать ими более новые encrypted snapshots. Пока защита активна, операции используют сохранённые снапшоты как есть. Если нужно осознанно принять восстановленные live-credentials в encrypted snapshots, выполните:
+После restore credentials каждого управляемого профиля, которые restore действительно изменил, запоминаются по digest, если encrypted snapshot обновлялся после создания backup: такие восстановленные credentials старее, и обычные операции (`switch`, `exec`, `transfer`) не должны silently перезаписать ими более новый snapshot. Пока восстановленные credentials не менялись, операции возвращают в config credentials из снапшота и сохраняют восстановленные остальные настройки. Как только credentials изменены после restore (например, `modal token new`), live-секция снова считается более новой и синхронизируется как обычно.
+
+Повреждённая live-секция (например, нет `token_secret` или смешаны token и OAuth) никогда не перезаписывает снапшот с credentials: `switch` и `exec` восстанавливают её credentials из снапшота и сохраняют остальные live-настройки. Если нужно осознанно принять восстановленные live-credentials в encrypted snapshots, выполните:
 
 ```bash
 modal-cockpit sync
