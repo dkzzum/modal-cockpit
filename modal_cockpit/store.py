@@ -316,6 +316,18 @@ class Store:
             raise StoreError(f"backup {backup_id!r} не прошёл проверку SHA-256")
         return payload
 
+    def prune_backups(self, keep: int) -> list[str]:
+        """Delete the oldest encrypted config backups, keeping the newest ``keep`` files."""
+
+        if keep < 0:
+            raise StoreError("количество сохраняемых backups не может быть отрицательным")
+        self.ensure_layout()
+        backups = sorted(path for path in self.backups_dir.glob("*.mcbackup") if path.is_file())
+        doomed = backups[: max(0, len(backups) - keep)]
+        for path in doomed:
+            path.unlink()
+        return [path.name for path in doomed]
+
     def list_backups(self) -> list[dict[str, Any]]:
         self.ensure_layout()
         result: list[dict[str, Any]] = []

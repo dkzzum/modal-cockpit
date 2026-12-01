@@ -137,7 +137,7 @@ modal-cockpit switch work --verify
 
 ### 5. Параллельная работа без глобального переключения
 
-`exec` выставляет `MODAL_PROFILE` и управляемый `MODAL_CONFIG_PATH` только для одной команды. По умолчанию он также удаляет credential overrides и transport overrides (`MODAL_ENVIRONMENT`, `MODAL_SERVER_URL`, `MODAL_STREAMS_URL`, `MODAL_OVERRIDE_HEADERS`, `MODAL_DISABLE_API_PROXY`), чтобы унаследованное состояние shell не отправило команду в другой аккаунт или endpoint. Также удаляются runtime-переменные контейнера Modal (`MODAL_IS_REMOTE`, `MODAL_TASK_ID`, `MODAL_SYNC_ENTRYPOINT` и подобные), поэтому `exec` ведёт себя как локальный CLI даже внутри контейнера Modal. Остальные optional feature flags Modal сознательно наследуются; `--keep-env` нужен только если осознанно требуется сохранить и credential variables. Код выхода дочерней команды возвращается без изменений (`127` — команда не найдена, `126` — не исполняемая, `128+N` — завершена сигналом `N`). Ctrl-C доходит до дочернего процесса через терминал, поэтому Modal может штатно остановить app; `SIGTERM`/`SIGHUP`, отправленные modal-cockpit, пересылаются дочернему процессу. Команда `env` выводит соответствующие `unset`:
+`exec` выставляет `MODAL_PROFILE` и управляемый `MODAL_CONFIG_PATH` только для одной команды. По умолчанию он также удаляет credential overrides и transport overrides (`MODAL_ENVIRONMENT`, `MODAL_SERVER_URL`, `MODAL_STREAMS_URL`, `MODAL_OVERRIDE_HEADERS`, `MODAL_DISABLE_API_PROXY`), чтобы унаследованное состояние shell не отправило команду в другой аккаунт или endpoint. Также удаляются runtime-переменные контейнера Modal (`MODAL_IS_REMOTE`, `MODAL_TASK_ID`, `MODAL_SYNC_ENTRYPOINT` и подобные), поэтому `exec` ведёт себя как локальный CLI даже внутри контейнера Modal. Остальные optional feature flags Modal сознательно наследуются; `--keep-env` нужен только если осознанно требуется сохранить и credential variables. Код выхода дочерней команды возвращается без изменений (`127` — команда не найдена, `126` — не исполняемая, `128+N` — завершена сигналом `N`). Сигналы остановки доходят до команды ровно один раз: Ctrl-C и другие сигналы, отправленные всей группе процессов, команда обрабатывает сама, поэтому Modal может штатно остановить app, а `SIGINT`/`SIGTERM`/`SIGHUP`, отправленные только modal-cockpit (supervisor, `kill PID`), пересылаются ей. Команда `env` выводит соответствующие `unset`:
 
 ```bash
 modal-cockpit exec personal -- modal app list
@@ -215,6 +215,12 @@ modal-cockpit backup --reason before-rotation
 
 ```bash
 modal-cockpit backups
+```
+
+Backups никогда не удаляются автоматически, и каждый backup хранит credentials, которые были в config на тот момент, — они расшифровываются локальным ключом. После ротации или отзыва токенов удаляйте старые backups явно:
+
+```bash
+modal-cockpit backups --prune --keep 20 --yes
 ```
 
 Восстановление всего `~/.modal.toml` из backup:
@@ -323,7 +329,10 @@ modal-cockpit --home ~/.modal-cockpit --config-path ~/.modal.toml list
 - Modal сам требует plaintext `~/.modal.toml`, поэтому полное шифрование рабочего файла невозможно;
 - `encryption.key` лежит локально рядом с хранилищем; это защищает от случайного копирования/backups наружу, но не от вредоносного процесса с правами того же пользователя;
 - CLI никогда не печатает токены в `list/current/switch`, но при ручной передаче секретов аргументами shell и process table могут их видеть;
-- lock сериализует операции `modal-cockpit`, но не может запретить самому Modal CLI или другому процессу писать файл; поэтому перед записью дополнительно выполняется проверка внешних изменений.
+- lock сериализует операции `modal-cockpit`, но не может запретить самому Modal CLI или другому процессу писать файл; поэтому перед записью дополнительно выполняется проверка внешних изменений;
+- профиль, записанный dotted keys (`name.token_id = ...`) или разнесёнными таблицами, можно активировать, но переписать его секцию (восстановление из снапшота, `add`, `login`, `--force-snapshot`) нельзя — команда остановится с понятной ошибкой, ничего не изменив;
+- `transfer` при `SIGTERM`/`SIGHUP`/Ctrl-C останавливает Modal CLI и удаляет plaintext staging; после `SIGKILL` или сбоя питания остатки находит `doctor`;
+- инвентаризация volume вызывает Modal CLI по одному разу на каждую директорию (около 2 секунд на вызов), поэтому volumes с тысячами директорий переносятся долго.
 
 ## Разработка
 

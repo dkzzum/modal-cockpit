@@ -1630,3 +1630,94 @@ def test_login_output_is_redacted(cockpit, tmp_path: Path, monkeypatch, capfd):
     captured = capfd.readouterr()
     assert "leakedsecret456" not in captured.out + captured.err
     assert "leakedtoken123" not in captured.out + captured.err
+
+
+def test_switch_without_changes_does_not_create_backup(cockpit):
+    seed_alpha_beta(cockpit)
+    cockpit.switch("beta")
+    before = sorted(cockpit.store.backups_dir.glob("*.mcbackup"))
+
+    result = cockpit.switch("beta")
+
+    assert result.changed is False
+    assert result.backup_id is None
+    assert sorted(cockpit.store.backups_dir.glob("*.mcbackup")) == before
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        'alpha.token_id = "ak-alpha"\nalpha.token_secret = "as-alpha"\n\n[beta]\ntoken_id = "ak-beta"\ntoken_secret = "as-beta"\nactive = true\n',
+        '[alpha]\ntoken_id = "ak-alpha"\ntoken_secret = "as-alpha"\n\n[beta]\ntoken_id = "ak-beta"\ntoken_secret = "as-beta"\nactive = true\n\n[alpha.extra]\nkey = 1\n',
+    ],
+)
+def test_switch_supports_dotted_and_out_of_order_profile_tables(cockpit, config):
+    cockpit.config_path.write_text(config, encoding="utf-8")
+    cockpit.capture("alpha", profile="alpha")
+    cockpit.capture("beta", profile="beta")
+    before = read_toml(cockpit.config_path)
+
+    cockpit.switch("alpha")
+
+    after = read_toml(cockpit.config_path)
+    assert after["alpha"].pop("active") is True
+    assert before["beta"].pop("active") is True
+    assert after == before
+    with pytest.raises(ConfigError, match="обычной секцией"):
+        cockpit.switch("alpha", force_snapshot=True)
+    assert read_toml(cockpit.config_path)["alpha"]["active"] is True
+
+
+def test_volume_file_names_are_escaped_in_error_messages(cockpit, tmp_path: Path):
+    hostile = "evil\x1b[2J\x1b]0;owned\x07.txt"
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    with pytest.raises(CockpitError) as error:
+        ModalCockpit._validate_downloaded_inventory({hostile: ("file", 1)}, staging, volume="data")
+    assert "\x1b" not in str(error.value) and "\x07" not in str(error.value)
+    assert "evil" in str(error.value)
+
+
+def test_batch_transfer_rejects_unusable_volume_names_before_copying(cockpit, tmp_path: Path, monkeypatch):
+    seed_transfer_accounts(cockpit)
+    state_path = install_fake_volume_modal(
+        tmp_path,
+        monkeypatch,
+        {"profiles": {"alpha": {"volumes": {"aaa": {"a.txt": "1"}, "ap-" + "Z" * 22: {"b.txt": "2"}}}, "beta": {"volumes": {}}}},
+    )
+    with pytest.raises(CockpitError, match="ap-ZZZ"):
+        cockpit.transfer_volumes("alpha", "beta")
+    assert json.loads(state_path.read_text(encoding="utf-8"))["profiles"]["beta"]["volumes"] == {}
+
+
+def test_lock_files_are_private_even_with_permissive_umask(cockpit):
+    previous = os.umask(0)
+    try:
+        seed_alpha_beta(cockpit)
+        cockpit.switch("beta")
+    finally:
+        os.umask(previous)
+    for path in cockpit.store.root.rglob("*"):
+        assert stat.S_IMODE(path.lstat().st_mode) & 0o077 == 0, path
+
+
+def test_doctor_reports_interrupted_config_write_leftovers(cockpit):
+    seed_alpha_beta(cockpit)
+    leftover = cockpit.config_path.parent / f".{cockpit.config_path.name}.123.abc.tmp"
+    leftover.write_text("token_secret = 'as-alpha'\n", encoding="utf-8")
+    checks = {item["name"]: item for item in cockpit.doctor()}
+    assert checks["config-temp-files"]["level"] == "warn"
+    assert "as-alpha" not in checks["config-temp-files"]["message"]
+
+
+def test_interrupted_atomic_write_removes_its_temp_file(tmp_path: Path, monkeypatch):
+    import modal_cockpit.atomic as atomic_module
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(atomic_module.os, "replace", interrupted)
+    target = tmp_path / "secret.toml"
+    with pytest.raises(KeyboardInterrupt):
+        atomic_module.write_text_atomic(target, "token_secret = 'x'\n")
+    assert list(tmp_path.iterdir()) == []

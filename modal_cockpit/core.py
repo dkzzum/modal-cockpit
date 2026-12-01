@@ -6,11 +6,14 @@ import json
 import os
 import re
 import secrets
+import select
 import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
+import time
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -81,6 +84,17 @@ OAUTH_CONFIG_KEYS = (
 )
 TOKEN_CONFIG_KEYS = ("token_id", "token_secret")
 AUTH_CONFIG_KEYS = TOKEN_CONFIG_KEYS + OAUTH_CONFIG_KEYS
+FORWARDED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+# Lives in the same process group as `exec` and its command and reports every signal it gets, which
+# tells a signal sent to the whole group (the command already has it) from one sent to modal-cockpit alone.
+SIGNAL_CANARY = """import os, signal
+def report(signum, frame):
+    os.write(1, bytes([signum]))
+for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(signum, report)
+while os.read(0, 1):
+    pass
+"""
 
 
 @dataclass
@@ -367,7 +381,7 @@ class ModalCockpit:
             account = self.store.load_account(alias)
             modal_profile = account["modal_profile"]
             cfg = self._load_config()
-            backup_id = self._backup_if_exists(cfg, f"before-switch-{alias}")
+            backup_id: str | None = None
 
             synced = self._sync_managed_from_data_locked(cfg.data, exclude_alias=alias)
             restored_missing = modal_profile not in cfg.data
@@ -389,6 +403,7 @@ class ModalCockpit:
             new_data = validate_rendered_config(new_text, expected_active=modal_profile)
             changed = new_text != cfg.text
             if changed:
+                backup_id = self._backup_if_exists(cfg, f"before-switch-{alias}")
                 self._write_config_transaction(cfg, new_text)
 
             self.store.save_account(
@@ -623,21 +638,62 @@ class ModalCockpit:
 
     @staticmethod
     def _wait_forwarding_signals(process: subprocess.Popen[Any]) -> int:
-        """Wait like a shell: Ctrl-C reaches the child via the terminal, so the child decides how to stop.
+        """Wait for the command, delivering every stop request to it exactly once.
 
-        SIGINT is ignored here because the terminal already delivers it to the whole foreground process
-        group; SIGTERM and SIGHUP usually target only this process and are forwarded to the child.
+        Ctrl-C and other signals aimed at the whole process group reach the command directly, and a
+        second copy would turn Modal's graceful shutdown into a forced one that leaves the app running.
+        A signal sent to modal-cockpit alone (a supervisor, ``kill PID``) never reaches the command, so
+        it has to be forwarded. A canary process in the same group tells the two cases apart.
         """
 
+        try:
+            canary: subprocess.Popen[bytes] | None = subprocess.Popen(
+                [sys.executable, "-I", "-S", "-c", SIGNAL_CANARY],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            canary = None
+        reported = bytearray()
+
+        def terminal_delivers(signum: int) -> bool:
+            if signum != signal.SIGINT:
+                return False
+            try:
+                tty = os.open(os.ctermid(), os.O_RDONLY | os.O_NOCTTY)
+            except OSError:
+                return False
+            try:
+                return os.tcgetpgrp(tty) == os.getpgrp()
+            except OSError:
+                return False
+            finally:
+                os.close(tty)
+
+        def group_received(signum: int) -> bool:
+            if canary is None or canary.stdout is None:
+                return terminal_delivers(signum)
+            deadline = time.monotonic() + 0.3
+            while signum not in reported:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([canary.stdout], [], [], remaining)[0]:
+                    return False
+                data = os.read(canary.stdout.fileno(), 64)
+                if not data:
+                    return canary.wait() == -signum or terminal_delivers(signum)
+                reported.extend(data)
+            reported.remove(signum)
+            return True
+
         def forward(signum: int, _frame: Any) -> None:
-            if process.poll() is None:
+            if process.poll() is None and not group_received(signum):
                 process.send_signal(signum)
 
-        handlers = {signal.SIGINT: signal.SIG_IGN, signal.SIGTERM: forward, signal.SIGHUP: forward}
         previous: dict[int, Any] = {}
         try:
-            for signum, handler in handlers.items():
-                previous[signum] = signal.signal(signum, handler)
+            for signum in FORWARDED_SIGNALS:
+                previous[signum] = signal.signal(signum, forward)
         except ValueError:
             pass
         try:
@@ -645,6 +701,15 @@ class ModalCockpit:
         finally:
             for signum, handler in previous.items():
                 signal.signal(signum, handler)
+            if canary is not None:
+                for stream in (canary.stdin, canary.stdout):
+                    if stream is not None:
+                        stream.close()
+                try:
+                    canary.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    canary.kill()
+                    canary.wait()
 
     @staticmethod
     def _redact_modal_output(text: str) -> str:
@@ -672,20 +737,32 @@ class ModalCockpit:
         process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         assert process.stdout is not None
         pending = b""
-        while True:
-            chunk = process.stdout.read1(4096)
-            if not chunk:
-                break
-            pending += chunk
-            cut = max(pending.rfind(separator) for separator in (b"\n", b"\r", b" ", b"\t"))
-            if cut < 0 and len(pending) <= 1 << 20:
-                continue
-            cut = len(pending) if cut < 0 else cut + 1
-            emit, pending = pending[:cut], pending[cut:]
-            self._write_all(2, self._redact_bytes_for_alias(emit, alias))
-        if pending:
-            self._write_all(2, self._redact_bytes_for_alias(pending, alias))
-        return process.wait()
+        try:
+            while True:
+                chunk = process.stdout.read1(4096)
+                if not chunk:
+                    break
+                pending += chunk
+                cut = max(pending.rfind(separator) for separator in (b"\n", b"\r", b" ", b"\t"))
+                if cut < 0 and len(pending) <= 1 << 20:
+                    continue
+                cut = len(pending) if cut < 0 else cut + 1
+                emit, pending = pending[:cut], pending[cut:]
+                self._write_all(2, self._redact_bytes_for_alias(emit, alias))
+            if pending:
+                self._write_all(2, self._redact_bytes_for_alias(pending, alias))
+            return process.wait()
+        except BaseException:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            raise
+        finally:
+            process.stdout.close()
 
     @staticmethod
     def _write_all(fd: int, data: bytes) -> None:
@@ -769,6 +846,10 @@ class ModalCockpit:
         return entries
 
     @staticmethod
+    def _quote_names(names: Sequence[str], limit: int = 5) -> str:
+        return ", ".join(repr(name) for name in names[:limit])
+
+    @staticmethod
     def _staging_file_sizes(staging: Path) -> dict[str, int]:
         result: dict[str, int] = {}
         for root, _dirs, files in os.walk(staging):
@@ -792,14 +873,14 @@ class ModalCockpit:
         if missing or unexpected:
             details = []
             if missing:
-                details.append("не скачаны: " + ", ".join(missing[:5]))
+                details.append("не скачаны: " + ModalCockpit._quote_names(missing))
             if unexpected:
-                details.append("лишние локальные файлы: " + ", ".join(unexpected[:5]))
+                details.append("лишние локальные файлы: " + ModalCockpit._quote_names(unexpected))
             raise CockpitError(f"download volume {volume!r} incomplete или несогласован: " + "; ".join(details))
         mismatched = sorted(path for path, size in remote_files.items() if local_files[path] != size)
         if mismatched:
             raise CockpitError(
-                f"download volume {volume!r} incomplete: размеры не совпадают у " + ", ".join(mismatched[:5])
+                f"download volume {volume!r} incomplete: размеры не совпадают у " + ModalCockpit._quote_names(mismatched)
             )
 
     def _write_transfer_journal(self, staging_parent: Path, *, volume: str, phase: str) -> Path:
@@ -1145,7 +1226,7 @@ class ModalCockpit:
                     mismatches.extend(sorted(set(verify_manifest) - set(source_manifest)))
                 if mismatches:
                     raise CockpitError(
-                        f"verification failed для {len(mismatches)} файлов ({', '.join(mismatches[:5])}); "
+                        f"verification failed для {len(mismatches)} файлов ({self._quote_names(mismatches)}); "
                         "destination не откатывался автоматически"
                     )
                 verified = True
@@ -1159,7 +1240,7 @@ class ModalCockpit:
                 unexpected = sorted(path for path, (kind, _size) in destination_inventory.items() if kind == "file")
                 if unexpected and not force:
                     raise CockpitError(
-                        f"verification failed: source пуст, но destination содержит файлы: {', '.join(unexpected[:5])}"
+                        f"verification failed: source пуст, но destination содержит файлы: {self._quote_names(unexpected)}"
                     )
                 verified = True
 
@@ -1223,6 +1304,10 @@ class ModalCockpit:
                 volume = validate_name(volume, label="имя Modal volume")
                 if volume not in names:
                     names.append(volume)
+        for volume in names:
+            self.validate_destination_volume_name(volume)
+            if volume.startswith("-"):
+                raise CockpitError(f"имя volume {volume!r} начинается с '-'; такой volume нельзя безопасно передать Modal CLI")
         for volume in names:
             self.preflight_volume_transfer(
                 source_alias,
@@ -1412,6 +1497,29 @@ class ModalCockpit:
                     add("error", f"account:{alias}", str(exc))
         except Exception as exc:  # noqa: BLE001
             add("error", "store-index", str(exc))
+
+        try:
+            config_leftovers = sorted(self.config_path.parent.glob(f".{self.config_path.name}.*.tmp"))
+        except OSError:
+            config_leftovers = []
+        if config_leftovers:
+            add(
+                "warn",
+                "config-temp-files",
+                f"рядом с Modal config остались plaintext временные файлы прерванной записи: {len(config_leftovers)} "
+                f"({', '.join(path.name for path in config_leftovers[:3])}); удалите их вручную",
+            )
+        try:
+            backup_count = sum(1 for _ in self.store.backups_dir.glob("*.mcbackup"))
+        except OSError:
+            backup_count = 0
+        if backup_count:
+            add(
+                "ok",
+                "backups",
+                f"encrypted backups: {backup_count}; старые credentials в них остаются расшифровываемыми, "
+                "лишние удаляются командой `modal-cockpit backups --prune --keep N`",
+            )
 
         tmp_dir = self.store.root / "tmp"
         if tmp_dir.exists():

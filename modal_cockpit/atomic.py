@@ -50,13 +50,15 @@ def write_bytes_atomic(path: Path, data: bytes, *, mode: int = 0o600) -> None:
         if os.name == "posix":
             os.chmod(path, mode)
         _fsync_dir(parent)
-    except Exception as exc:
+    except BaseException as exc:
         if fd is not None:
             os.close(fd)
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
+        if not isinstance(exc, Exception):
+            raise
         raise StoreError(f"не удалось атомарно записать {path}: {exc}") from exc
 
 
@@ -76,7 +78,12 @@ def exclusive_lock(lock_path: Path, *, timeout_seconds: float = 10.0) -> Iterato
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     if fcntl is None:
         raise StoreError("fcntl недоступен: modal-cockpit поддерживает только POSIX-системы")
-    handle = lock_path.open("a+b")
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        os.fchmod(fd, 0o600)
+    except OSError as exc:
+        raise StoreError(f"не удалось открыть lock {lock_path}: {exc}") from exc
+    handle = os.fdopen(fd, "a+b")
     locked = False
     try:
         deadline = time.monotonic() + timeout_seconds

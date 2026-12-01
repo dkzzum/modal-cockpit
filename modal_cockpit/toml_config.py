@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import tomlkit
+from tomlkit.container import OutOfOrderTableProxy
 from tomlkit.items import AbstractTable
 
 from .errors import ConfigError
@@ -117,6 +118,11 @@ def upsert_profile_section(
         return
 
     existing = doc[profile]
+    if isinstance(existing, OutOfOrderTableProxy):
+        raise ConfigError(
+            f"профиль {profile!r} задан dotted keys или разнесёнными таблицами; modal-cockpit не может безопасно "
+            f"переписать такую секцию — оформите её одной обычной секцией [{profile}]"
+        )
     if not isinstance(existing, AbstractTable):
         raise ConfigError(f"профиль {profile!r} в TOML не является таблицей")
     if replace:
@@ -127,12 +133,18 @@ def upsert_profile_section(
 
 
 def set_only_active_profile(doc: tomlkit.TOMLDocument, profile: str) -> None:
-    if profile not in doc or not isinstance(doc[profile], AbstractTable):
+    table_types = (AbstractTable, OutOfOrderTableProxy)
+    if profile not in doc:
         raise ConfigError(f"профиль {profile!r} отсутствует в Modal config")
-    for item in doc.values():
-        if isinstance(item, AbstractTable) and "active" in item:
-            del item["active"]
-    doc[profile]["active"] = True  # type: ignore[index]
+    if not isinstance(doc[profile], table_types):
+        raise ConfigError(f"профиль {profile!r} в TOML не является таблицей")
+    try:
+        for item in doc.values():
+            if isinstance(item, table_types) and "active" in item:
+                del item["active"]
+        doc[profile]["active"] = True  # type: ignore[index]
+    except Exception as exc:
+        raise ConfigError(f"не удалось безопасно изменить active-флаг в Modal config: {exc}") from exc
 
 
 def remove_profile_section(doc: tomlkit.TOMLDocument, profile: str) -> bool:

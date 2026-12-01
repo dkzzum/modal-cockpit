@@ -144,7 +144,7 @@ modal-cockpit switch work --verify
 
 ### 5. Run commands in parallel without switching globally
 
-`exec` sets `MODAL_PROFILE` and the managed `MODAL_CONFIG_PATH` only for one child process. By default it also removes credential overrides plus transport overrides such as `MODAL_ENVIRONMENT`, `MODAL_SERVER_URL`, `MODAL_STREAMS_URL`, `MODAL_OVERRIDE_HEADERS` and `MODAL_DISABLE_API_PROXY`, so inherited shell state cannot silently redirect the command to another account or endpoint. Modal container runtime variables (`MODAL_IS_REMOTE`, `MODAL_TASK_ID`, `MODAL_SYNC_ENTRYPOINT` and similar) are removed too, so `exec` behaves like a local CLI even inside a Modal container. Other optional Modal feature flags are intentionally inherited; use `--keep-env` only when credential variables are also needed. The child's exit code is returned unchanged (`127` if the command is not found, `126` if it is not executable, `128+N` if it died from signal `N`). Ctrl-C is delivered to the child through the terminal, so Modal can stop its app gracefully; `SIGTERM`/`SIGHUP` sent to modal-cockpit are forwarded to the child. The `env` command emits matching `unset` commands:
+`exec` sets `MODAL_PROFILE` and the managed `MODAL_CONFIG_PATH` only for one child process. By default it also removes credential overrides plus transport overrides such as `MODAL_ENVIRONMENT`, `MODAL_SERVER_URL`, `MODAL_STREAMS_URL`, `MODAL_OVERRIDE_HEADERS` and `MODAL_DISABLE_API_PROXY`, so inherited shell state cannot silently redirect the command to another account or endpoint. Modal container runtime variables (`MODAL_IS_REMOTE`, `MODAL_TASK_ID`, `MODAL_SYNC_ENTRYPOINT` and similar) are removed too, so `exec` behaves like a local CLI even inside a Modal container. Other optional Modal feature flags are intentionally inherited; use `--keep-env` only when credential variables are also needed. The child's exit code is returned unchanged (`127` if the command is not found, `126` if it is not executable, `128+N` if it died from signal `N`). Stop signals reach the command exactly once: Ctrl-C and other signals sent to the whole process group are left to the command itself, so Modal can stop its app gracefully, while `SIGINT`/`SIGTERM`/`SIGHUP` sent to modal-cockpit alone (a supervisor, `kill PID`) are forwarded to it. The `env` command emits matching `unset` commands:
 
 ```bash
 modal-cockpit exec personal -- modal app list
@@ -222,6 +222,12 @@ List backups:
 
 ```bash
 modal-cockpit backups
+```
+
+Backups are never deleted automatically, and every backup keeps the credentials that were in the config at that moment, decryptable with the local key. After rotating or revoking tokens, delete the old ones explicitly:
+
+```bash
+modal-cockpit backups --prune --keep 20 --yes
 ```
 
 Restore the whole Modal config:
@@ -331,7 +337,10 @@ Important limitations:
 - `encryption.key` is stored locally next to the encrypted data. This protects against accidental copying or backup leakage, but not against malicious software running as the same OS user;
 - the CLI never intentionally prints token values in `list`, `current`, or `switch` output;
 - shell history and process listings can expose secrets if they are passed directly as command-line arguments;
-- the lock serializes `modal-cockpit` operations, but cannot prevent Modal CLI or another process from writing the file. The additional external-change check exists for that reason.
+- the lock serializes `modal-cockpit` operations, but cannot prevent Modal CLI or another process from writing the file. The additional external-change check exists for that reason;
+- a profile written with dotted keys (`name.token_id = ...`) or split tables can be activated, but its section cannot be rewritten (restore from snapshot, `add`, `login`, `--force-snapshot`): the command stops with a clear error and changes nothing;
+- on `SIGTERM`/`SIGHUP`/Ctrl-C `transfer` stops Modal CLI and removes plaintext staging; after `SIGKILL` or a power loss `doctor` reports the leftovers;
+- volume inventory calls Modal CLI once per directory (about 2 seconds per call), so volumes with thousands of directories take a long time to transfer.
 
 ## Development
 

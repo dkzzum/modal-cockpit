@@ -4,6 +4,8 @@ import io
 import sys
 from pathlib import Path
 
+import pytest
+
 from modal_cockpit.cli import confirm_or_fail, main
 from modal_cockpit.core import ModalCockpit
 
@@ -285,3 +287,143 @@ def test_closed_stdout_pipe_does_not_print_traceback(tmp_path):
     stderr = process.stderr.read().decode()
     process.wait(timeout=20)
     assert "Traceback" not in stderr
+
+
+_COUNTING_CHILD = (
+    "import pathlib, signal, sys, time\n"
+    "count = 0\n"
+    "def handler(*args):\n"
+    "    global count\n"
+    "    count += 1\n"
+    "signal.signal(signal.SIGINT, handler)\n"
+    "print('ready', flush=True)\n"
+    "deadline = time.time() + 30\n"
+    "while count == 0 and time.time() < deadline:\n"
+    "    time.sleep(0.02)\n"
+    "time.sleep(1.5)\n"
+    "pathlib.Path(sys.argv[1]).write_text(str(count))\n"
+    "sys.exit(42)\n"
+)
+
+
+def _counting_command(tmp_path, counter):
+    import sys as sys_module
+
+    child = tmp_path / "counting_child.py"
+    child.write_text(_COUNTING_CHILD, encoding="utf-8")
+    return _cli(tmp_path, "exec", "alpha", "--", sys_module.executable, str(child), str(counter))
+
+
+@pytest.mark.parametrize("target", ["process", "group"])
+def test_exec_delivers_sigint_exactly_once_without_terminal(tmp_path, target):
+    import os as os_module
+    import signal as signal_module
+    import subprocess as subprocess_module
+
+    _seed_cli_account(tmp_path)
+    counter = tmp_path / "count.txt"
+    process = subprocess_module.Popen(
+        _counting_command(tmp_path, counter), env=_cli_env(tmp_path), stdout=subprocess_module.PIPE, start_new_session=True
+    )
+    assert process.stdout.readline().strip() == b"ready"
+    if target == "group":
+        os_module.killpg(process.pid, signal_module.SIGINT)
+    else:
+        process.send_signal(signal_module.SIGINT)
+    assert process.wait(timeout=30) == 42
+    assert counter.read_text() == "1"
+
+
+def test_exec_delivers_terminal_ctrl_c_exactly_once(tmp_path):
+    import os as os_module
+    import pty
+    import select
+
+    _seed_cli_account(tmp_path)
+    counter = tmp_path / "count.txt"
+    command = _counting_command(tmp_path, counter)
+    pid, master = pty.fork()
+    if pid == 0:
+        os_module.execve(command[0], command, _cli_env(tmp_path))
+    output = b""
+    while b"ready" not in output and select.select([master], [], [], 20)[0]:
+        output += os_module.read(master, 1024)
+    os_module.write(master, b"\x03")
+    _, status = os_module.waitpid(pid, 0)
+    os_module.close(master)
+    assert os_module.waitstatus_to_exitcode(status) == 42
+    assert counter.read_text() == "1"
+
+
+def test_sigterm_during_transfer_removes_plaintext_staging_and_stops_modal(tmp_path):
+    import os as os_module
+    import signal as signal_module
+    import subprocess as subprocess_module
+    import time as time_module
+
+    _seed_cli_account(tmp_path)
+    subprocess_module.run(
+        _cli(tmp_path, "add", "beta", "--token-id", "ak-beta-secret", "--token-secret", "-"),
+        input="as-beta-secret\n", text=True, env=_cli_env(tmp_path), check=True, capture_output=True,
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    marker = tmp_path / "modal.pid"
+    fake = bin_dir / "modal"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys, time\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['volume', 'list']:\n"
+        "    print(json.dumps([{'name': 'data'}] if os.environ['MODAL_PROFILE'] == 'alpha' else []))\n"
+        "elif args[:2] == ['volume', 'ls']:\n"
+        "    print(json.dumps([{'filename': 'secret.txt', 'type': 'file', 'size': 15}]))\n"
+        "elif args[:2] == ['volume', 'get']:\n"
+        "    pathlib.Path(args[-1], 'secret.txt').write_text('PLAINTEXT-DATA!')\n"
+        "    pathlib.Path(os.environ['FAKE_MODAL_PID']).write_text(str(os.getpid()))\n"
+        "    time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    env = _cli_env(tmp_path, FAKE_MODAL_PID=str(marker))
+    env["PATH"] = f"{bin_dir}{os_module.pathsep}{env['PATH']}"
+    process = subprocess_module.Popen(
+        _cli(tmp_path, "transfer", "alpha", "beta", "data", "--yes"),
+        env=env, stdout=subprocess_module.DEVNULL, stderr=subprocess_module.DEVNULL, start_new_session=True,
+    )
+    deadline = time_module.time() + 30
+    while not marker.exists() and time_module.time() < deadline:
+        time_module.sleep(0.05)
+    modal_pid = int(marker.read_text())
+    process.send_signal(signal_module.SIGTERM)
+    assert process.wait(timeout=30) == 128 + signal_module.SIGTERM
+
+    leftovers = [path for path in (tmp_path / "store" / "tmp").rglob("*")]
+    assert leftovers == []
+    deadline = time_module.time() + 10
+    alive = True
+    while alive and time_module.time() < deadline:
+        try:
+            os_module.kill(modal_pid, 0)
+            time_module.sleep(0.05)
+        except ProcessLookupError:
+            alive = False
+    assert not alive
+
+
+def test_backups_prune_keeps_newest_and_requires_confirmation(tmp_path, capsys):
+    from modal_cockpit.cli import main
+
+    base = ["--home", str(tmp_path / "store"), "--config-path", str(tmp_path / ".modal.toml")]
+    (tmp_path / ".modal.toml").write_text('[alpha]\ntoken_id = "ak-a"\ntoken_secret = "as-a"\nactive = true\n', encoding="utf-8")
+    for _ in range(5):
+        assert main(base + ["backup"]) == 0
+    backups_dir = tmp_path / "store" / "backups"
+    newest = sorted(path.name for path in backups_dir.glob("*.mcbackup"))[-2:]
+
+    assert main(base + ["backups", "--prune"]) == 2
+    assert main(base + ["backups", "--prune", "--keep", "2"]) == 2
+    assert len(list(backups_dir.glob("*.mcbackup"))) == 5
+    assert main(base + ["backups", "--prune", "--keep", "2", "--yes"]) == 0
+    assert sorted(path.name for path in backups_dir.glob("*.mcbackup")) == newest
+    capsys.readouterr()

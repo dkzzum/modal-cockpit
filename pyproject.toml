@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools==82.0.1"]
+requires = ["setuptools==84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "modal-cockpit"
-version = "0.2.3"
+version = "0.2.4"
 description = "Safe multi-account switcher and volume transfer tool for Modal CLI profiles"
 readme = "README.md"
 requires-python = ">=3.11"

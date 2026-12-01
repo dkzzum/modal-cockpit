@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -338,6 +339,19 @@ def cmd_backup(args: argparse.Namespace) -> int:
 
 def cmd_backups(args: argparse.Namespace) -> int:
     cockpit = build_cockpit(args)
+    if args.prune:
+        if args.keep is None:
+            raise CockpitError("--prune требует --keep N: сколько самых новых backups оставить")
+        confirm_or_fail("delete old encrypted config backups", args.yes, f"keep newest {args.keep}")
+        with cockpit.store.lock():
+            removed = cockpit.store.prune_backups(args.keep)
+        if args.json:
+            print_json({"removed": removed, "kept": args.keep})
+        else:
+            print(f"removed backups: {len(removed)}")
+        return 0
+    if args.keep is not None:
+        raise CockpitError("--keep используется только вместе с --prune")
     backups = cockpit.store.list_backups()
     if args.json:
         print_json(backups)
@@ -480,8 +494,11 @@ def make_parser() -> argparse.ArgumentParser:
     p.add_argument("--reason", default="manual", help="backup reason label")
     p.set_defaults(func=cmd_backup)
 
-    p = sub.add_parser("backups", help="list encrypted config backups")
+    p = sub.add_parser("backups", help="list or prune encrypted config backups")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--prune", action="store_true", help="delete the oldest backups (requires --keep)")
+    p.add_argument("--keep", type=int, help="how many newest backups to keep when pruning")
+    p.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     p.set_defaults(func=cmd_backups)
 
     p = sub.add_parser("restore", help="restore an encrypted whole-config backup")
@@ -510,6 +527,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     parser = make_parser()
     args = parser.parse_args(argv)
+
+    def terminate(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    previous: dict[int, Any] = {}
+    try:
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            previous[signum] = signal.signal(signum, terminate)
+    except ValueError:
+        pass
+    try:
+        return _run(args)
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def _run(args: argparse.Namespace) -> int:
     try:
         return int(args.func(args) or 0)
     except ExternalCommandError as exc:
