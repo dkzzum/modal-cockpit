@@ -1583,3 +1583,50 @@ def test_restore_does_not_protect_snapshot_older_than_backup(cockpit, monkeypatc
 
     cockpit.ensure_profile_present("beta")
     assert read_toml(cockpit.config_path)["beta"]["token_secret"] == "as-beta-unsynced"
+
+
+def test_streaming_output_is_shown_promptly_not_buffered(cockpit, tmp_path: Path):
+    import select
+    import threading
+
+    seed_alpha_beta(cockpit)
+    script = tmp_path / "slow.py"
+    script.write_text("import sys, time\nprint('open this URL', flush=True)\ntime.sleep(5)\n", encoding="utf-8")
+    read_fd, write_fd = os.pipe()
+    saved = os.dup(2)
+    os.dup2(write_fd, 2)
+    try:
+        worker = threading.Thread(
+            target=cockpit._run_modal_streaming_redacted, args=([sys.executable, str(script)], dict(os.environ), "alpha")
+        )
+        worker.start()
+        ready, _, _ = select.select([read_fd], [], [], 3)
+        early = os.read(read_fd, 4096) if ready else b""
+        worker.join()
+    finally:
+        os.dup2(saved, 2)
+        os.close(write_fd)
+        os.close(read_fd)
+    assert b"open this URL" in early
+
+
+def test_login_output_is_redacted(cockpit, tmp_path: Path, monkeypatch, capfd):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_modal = bin_dir / "modal"
+    fake_modal.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os\n"
+        "print('created token ak-leakedtoken123 as-leakedsecret456', flush=True)\n"
+        "with open(os.environ['MODAL_CONFIG_PATH'], 'a', encoding='utf-8') as f:\n"
+        "    f.write('token_id = \"ak-login\"\\ntoken_secret = \"as-login\"\\n')\n",
+        encoding="utf-8",
+    )
+    fake_modal.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    cockpit.login_with_modal_cli("beta", activate=True)
+
+    captured = capfd.readouterr()
+    assert "leakedsecret456" not in captured.out + captured.err
+    assert "leakedtoken123" not in captured.out + captured.err

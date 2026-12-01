@@ -156,3 +156,132 @@ def test_doctor_json_is_machine_readable(tmp_path, capsys):
     assert rc == 0
     assert {"checks", "ok"} <= set(payload)
     assert all({"level", "name", "message"} <= set(item) for item in payload["checks"])
+
+
+def _cli_env(tmp_path, **extra):
+    import os as os_module
+
+    env = {key: value for key, value in os_module.environ.items() if not key.startswith("MODAL_")}
+    env.update(HOME=str(tmp_path / "home"), PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+    env.update(extra)
+    return env
+
+
+def _cli(tmp_path, *args):
+    import sys as sys_module
+
+    return [
+        sys_module.executable, "-m", "modal_cockpit",
+        "--home", str(tmp_path / "store"), "--config-path", str(tmp_path / ".modal.toml"), *args,
+    ]
+
+
+def _seed_cli_account(tmp_path):
+    import subprocess as subprocess_module
+
+    (tmp_path / "home").mkdir(exist_ok=True)
+    subprocess_module.run(
+        _cli(tmp_path, "add", "alpha", "--token-id", "ak-alpha-secret", "--token-secret", "-", "--activate"),
+        input="as-alpha-secret\n", text=True, env=_cli_env(tmp_path), check=True, capture_output=True,
+    )
+
+
+def test_exec_exit_codes_for_missing_and_non_executable_commands(tmp_path):
+    import subprocess as subprocess_module
+
+    _seed_cli_account(tmp_path)
+    missing = subprocess_module.run(
+        _cli(tmp_path, "exec", "alpha", "--", "definitely-not-a-command-xyz"),
+        env=_cli_env(tmp_path), capture_output=True, text=True, check=False,
+    )
+    script = tmp_path / "not-executable.sh"
+    script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    script.chmod(0o644)
+    denied = subprocess_module.run(
+        _cli(tmp_path, "exec", "alpha", "--", str(script)), env=_cli_env(tmp_path), capture_output=True, text=True, check=False
+    )
+    assert (missing.returncode, denied.returncode) == (127, 126)
+    assert "Traceback" not in missing.stderr + denied.stderr
+
+
+def _start_trapping_child(tmp_path, signum_name, exit_code):
+    import subprocess as subprocess_module
+    import sys as sys_module
+
+    child = tmp_path / "child.py"
+    child.write_text(
+        "import signal, sys, time\n"
+        f"signal.signal(signal.{signum_name}, lambda *a: sys.exit({exit_code}))\n"
+        "print('ready', flush=True)\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    process = subprocess_module.Popen(
+        _cli(tmp_path, "exec", "alpha", "--", sys_module.executable, str(child)),
+        env=_cli_env(tmp_path), stdout=subprocess_module.PIPE, stderr=subprocess_module.PIPE, text=True,
+        start_new_session=True,
+    )
+    assert process.stdout.readline().strip() == "ready"
+    return process
+
+
+def test_exec_ctrl_c_lets_child_shut_down_gracefully(tmp_path):
+    import os as os_module
+    import signal as signal_module
+
+    _seed_cli_account(tmp_path)
+    process = _start_trapping_child(tmp_path, "SIGINT", 42)
+    os_module.killpg(process.pid, signal_module.SIGINT)
+    assert process.wait(timeout=20) == 42
+
+
+def test_exec_forwards_sigterm_sent_only_to_cockpit(tmp_path):
+    import signal as signal_module
+
+    _seed_cli_account(tmp_path)
+    process = _start_trapping_child(tmp_path, "SIGTERM", 43)
+    process.send_signal(signal_module.SIGTERM)
+    assert process.wait(timeout=20) == 43
+
+
+def test_exec_and_env_strip_modal_container_runtime_variables(tmp_path):
+    import subprocess as subprocess_module
+    import sys as sys_module
+
+    _seed_cli_account(tmp_path)
+    runtime = {"MODAL_TASK_ID": "ta-1", "MODAL_SYNC_ENTRYPOINT": "x", "MODAL_WORKER_ID": "w"}
+    result = subprocess_module.run(
+        _cli(tmp_path, "exec", "alpha", "--", sys_module.executable, "-c",
+             "import os; print(sorted(k for k in os.environ if k in ('MODAL_TASK_ID','MODAL_SYNC_ENTRYPOINT','MODAL_WORKER_ID')))"),
+        env=_cli_env(tmp_path, **runtime), capture_output=True, text=True, check=True,
+    )
+    shell = subprocess_module.run(
+        _cli(tmp_path, "env", "alpha"), env=_cli_env(tmp_path), capture_output=True, text=True, check=True
+    )
+    assert result.stdout.strip() == "[]"
+    assert {"unset MODAL_TASK_ID", "unset MODAL_SYNC_ENTRYPOINT"} <= set(shell.stdout.splitlines())
+
+
+def test_current_json_reports_broken_config_as_json(tmp_path):
+    import json as json_module
+    import subprocess as subprocess_module
+
+    (tmp_path / "home").mkdir()
+    (tmp_path / ".modal.toml").write_text("[[[broken", encoding="utf-8")
+    result = subprocess_module.run(_cli(tmp_path, "current", "--json"), env=_cli_env(tmp_path), capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 2
+    assert "error" in json_module.loads(result.stdout)
+
+
+def test_closed_stdout_pipe_does_not_print_traceback(tmp_path):
+    import subprocess as subprocess_module
+
+    _seed_cli_account(tmp_path)
+    process = subprocess_module.Popen(
+        _cli(tmp_path, "list"), env=_cli_env(tmp_path), stdout=subprocess_module.PIPE, stderr=subprocess_module.PIPE
+    )
+    process.stdout.close()
+    stderr = process.stderr.read().decode()
+    process.wait(timeout=20)
+    assert "Traceback" not in stderr

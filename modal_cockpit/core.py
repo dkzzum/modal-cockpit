@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -57,6 +58,21 @@ TERMINAL_ENV_VARS = (
     "FORCE_TERMINAL",
     "TTY_COMPATIBLE",
 )
+RUNTIME_ENV_VARS = (
+    "MODAL_TASK_ID",
+    "MODAL_WORKER_ID",
+    "MODAL_IMAGE_ID",
+    "MODAL_SYNC_ENTRYPOINT",
+    "MODAL_FUNCTION_RUNTIME",
+    "MODAL_FUNCTION_RUNTIME_DEBUG",
+    "MODAL_RUNTIME_PERF_RECORD",
+    "MODAL_USE_CONTROL_PLANE_SIDECAR_CREATE",
+    "MODAL_HEARTBEAT_INTERVAL",
+    "MODAL_CUDA_CHECKPOINT_PATH",
+    "MODAL_RESTORE_STATE_PATH",
+    "MODAL_SNAPSHOT_DEBUG",
+)
+ISOLATION_ENV_VARS = TRANSPORT_ENV_VARS + RUNTIME_ENV_VARS + TERMINAL_ENV_VARS
 OAUTH_CONFIG_KEYS = (
     "oauth_refresh_token",
     "oauth_client_id",
@@ -582,7 +598,7 @@ class ModalCockpit:
         env = os.environ.copy()
         env["MODAL_PROFILE"] = account["modal_profile"]
         env["MODAL_CONFIG_PATH"] = str(self.config_path)
-        for name in TRANSPORT_ENV_VARS + TERMINAL_ENV_VARS:
+        for name in ISOLATION_ENV_VARS:
             env.pop(name, None)
         if not keep_credential_env:
             for name in CREDENTIAL_ENV_VARS:
@@ -595,12 +611,40 @@ class ModalCockpit:
         self.ensure_profile_present(alias)
         env = self.build_exec_environment(alias, keep_credential_env=keep_credential_env)
         try:
-            completed = subprocess.run(list(command), env=env, check=False)
+            process = subprocess.Popen(list(command), env=env)
+        except FileNotFoundError as exc:
+            raise ExternalCommandError(f"команда не найдена: {command[0]!r}", exit_code=127) from exc
+        except PermissionError as exc:
+            raise ExternalCommandError(f"команда не исполняемая: {command[0]!r}", exit_code=126) from exc
         except OSError as exc:
-            raise ExternalCommandError(f"не удалось запустить команду {command[0]!r}: {exc}") from exc
-        if completed.returncode < 0:
-            return 128 + abs(completed.returncode)
-        return completed.returncode
+            raise ExternalCommandError(f"не удалось запустить команду {command[0]!r}: {exc}", exit_code=126) from exc
+        returncode = self._wait_forwarding_signals(process)
+        return 128 + abs(returncode) if returncode < 0 else returncode
+
+    @staticmethod
+    def _wait_forwarding_signals(process: subprocess.Popen[Any]) -> int:
+        """Wait like a shell: Ctrl-C reaches the child via the terminal, so the child decides how to stop.
+
+        SIGINT is ignored here because the terminal already delivers it to the whole foreground process
+        group; SIGTERM and SIGHUP usually target only this process and are forwarded to the child.
+        """
+
+        def forward(signum: int, _frame: Any) -> None:
+            if process.poll() is None:
+                process.send_signal(signum)
+
+        handlers = {signal.SIGINT: signal.SIG_IGN, signal.SIGTERM: forward, signal.SIGHUP: forward}
+        previous: dict[int, Any] = {}
+        try:
+            for signum, handler in handlers.items():
+                previous[signum] = signal.signal(signum, handler)
+        except ValueError:
+            pass
+        try:
+            return process.wait()
+        finally:
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
 
     @staticmethod
     def _redact_modal_output(text: str) -> str:
@@ -633,16 +677,21 @@ class ModalCockpit:
             if not chunk:
                 break
             pending += chunk
-            if len(pending) > 4096:
-                cut = max(pending.rfind(separator) for separator in (b"\n", b"\r", b" ", b"\t"))
-                if cut < 0 and len(pending) <= 1 << 20:
-                    continue
-                cut = len(pending) if cut < 0 else cut + 1
-                emit, pending = pending[:cut], pending[cut:]
-                os.write(2, self._redact_bytes_for_alias(emit, alias))
+            cut = max(pending.rfind(separator) for separator in (b"\n", b"\r", b" ", b"\t"))
+            if cut < 0 and len(pending) <= 1 << 20:
+                continue
+            cut = len(pending) if cut < 0 else cut + 1
+            emit, pending = pending[:cut], pending[cut:]
+            self._write_all(2, self._redact_bytes_for_alias(emit, alias))
         if pending:
-            os.write(2, self._redact_bytes_for_alias(pending, alias))
+            self._write_all(2, self._redact_bytes_for_alias(pending, alias))
         return process.wait()
+
+    @staticmethod
+    def _write_all(fd: int, data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
 
     @staticmethod
     def _environment_args(environment: str | None) -> list[str]:
@@ -1254,7 +1303,7 @@ class ModalCockpit:
             write_text_atomic(temp_config, render_toml(doc), mode=0o600)
 
             env = os.environ.copy()
-            for name in (*CREDENTIAL_ENV_VARS, *TRANSPORT_ENV_VARS):
+            for name in (*CREDENTIAL_ENV_VARS, *ISOLATION_ENV_VARS):
                 env.pop(name, None)
             env["MODAL_PROFILE"] = profile
             env["MODAL_CONFIG_PATH"] = str(temp_config)
@@ -1262,11 +1311,11 @@ class ModalCockpit:
             if expires_in:
                 command.extend(["--expires-in", expires_in])
             try:
-                completed = subprocess.run(command, env=env, check=False)
+                returncode = self._run_modal_streaming_redacted(command, env, alias)
             except OSError as exc:
                 raise ExternalCommandError(f"не удалось запустить Modal CLI {modal!r}: {exc}") from exc
-            if completed.returncode != 0:
-                raise ExternalCommandError(f"modal token new завершился с кодом {completed.returncode}; аккаунт не captured")
+            if returncode != 0:
+                raise ExternalCommandError(f"modal token new завершился с кодом {returncode}; аккаунт не captured")
 
             login_cfg = load_modal_config(temp_config)
             if profile not in login_cfg.data:
@@ -1446,7 +1495,7 @@ class ModalCockpit:
         else:
             add("ok", "env-overrides", "credential env overrides не установлены")
 
-        transport_env = [name for name in TRANSPORT_ENV_VARS if os.environ.get(name)]
+        transport_env = [name for name in TRANSPORT_ENV_VARS + RUNTIME_ENV_VARS if os.environ.get(name)]
         if transport_env:
             add("warn", "env-transport", "установлены transport env overrides: " + ", ".join(transport_env))
         else:

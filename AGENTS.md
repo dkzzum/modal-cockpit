@@ -81,8 +81,9 @@ Do not set credential overrides yourself:
 Do not pass `--keep-env` to `modal-cockpit exec` unless the user explicitly asks
 for it. The default behavior intentionally strips credential overrides plus
 transport overrides (`MODAL_ENVIRONMENT`, `MODAL_SERVER_URL`, `MODAL_STREAMS_URL`,
-`MODAL_OVERRIDE_HEADERS`, `MODAL_DISABLE_API_PROXY`, `MODAL_IS_REMOTE`) and
-terminal-forcing variables that can corrupt machine-readable output. Use explicit
+`MODAL_OVERRIDE_HEADERS`, `MODAL_DISABLE_API_PROXY`, `MODAL_IS_REMOTE`), Modal
+container runtime variables (`MODAL_TASK_ID`, `MODAL_SYNC_ENTRYPOINT` and similar)
+and terminal-forcing variables that can corrupt machine-readable output. Use explicit
 Modal command options or profile settings instead of relying on inherited values.
 Do not use a login shell such as `sh -lc` inside `exec`; shell startup files can
 reintroduce the overrides that modal-cockpit just removed.

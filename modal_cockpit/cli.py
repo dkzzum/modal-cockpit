@@ -15,11 +15,10 @@ from typing import Any
 from . import __version__
 from .core import (
     CREDENTIAL_ENV_VARS,
-    TERMINAL_ENV_VARS,
-    TRANSPORT_ENV_VARS,
+    ISOLATION_ENV_VARS,
     ModalCockpit,
 )
-from .errors import CockpitError
+from .errors import CockpitError, ExternalCommandError
 from .paths import coerce_path, default_modal_config_path, default_store_home
 
 
@@ -183,7 +182,13 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 def cmd_current(args: argparse.Namespace) -> int:
     cockpit = build_cockpit(args)
-    data = cockpit.current_status()
+    try:
+        data = cockpit.current_status()
+    except CockpitError as exc:
+        if not args.json:
+            raise
+        print_json({"config_path": str(cockpit.config_path), "error": str(exc)})
+        return 2
     if args.json:
         print_json(data)
         return 0
@@ -226,7 +231,7 @@ def cmd_env(args: argparse.Namespace) -> int:
     env = cockpit.build_exec_environment(args.alias, keep_credential_env=args.keep_env)
     print(f"export MODAL_PROFILE={shell_quote(env['MODAL_PROFILE'])}")
     print(f"export MODAL_CONFIG_PATH={shell_quote(env['MODAL_CONFIG_PATH'])}")
-    for name in TRANSPORT_ENV_VARS + TERMINAL_ENV_VARS:
+    for name in ISOLATION_ENV_VARS:
         print(f"unset {name}")
     if not args.keep_env:
         for name in CREDENTIAL_ENV_VARS:
@@ -507,12 +512,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args) or 0)
+    except ExternalCommandError as exc:
+        print(f"modal-cockpit: error: {exc}", file=sys.stderr)
+        return exc.exit_code
     except CockpitError as exc:
         print(f"modal-cockpit: error: {exc}", file=sys.stderr)
         return 2
     except KeyboardInterrupt:
         print("modal-cockpit: interrupted", file=sys.stderr)
         return 130
+    except BrokenPipeError:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        return 141
 
 
 if __name__ == "__main__":
